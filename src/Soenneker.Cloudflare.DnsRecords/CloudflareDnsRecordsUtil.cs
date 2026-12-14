@@ -9,8 +9,6 @@ using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
 using System;
 using System.Collections.Generic;
-using Microsoft.Kiota.Abstractions.Serialization;
-using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -52,7 +50,7 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
             }
         };
 
-        return await AddRecord(zoneId, record, cancellationToken).NoSync();
+        return await AddRecord(zoneId, record, "A", name, cancellationToken).NoSync();
     }
 
     public async ValueTask<DnsRecordsDnsResponseSingle> AddCnameRecord(string zoneId, string name, string content, int ttl = 1, bool proxied = true,
@@ -78,7 +76,7 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
             }
         };
 
-        return await AddRecord(zoneId, record, cancellationToken).NoSync();
+        return await AddRecord(zoneId, record, "CNAME", name, cancellationToken).NoSync();
     }
 
     public async ValueTask<DnsRecordsDnsResponseSingle> AddTxtRecord(string zoneId, string name, string content, int ttl = 1,
@@ -104,7 +102,7 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
             }
         };
 
-        return await AddRecord(zoneId, record, cancellationToken).NoSync();
+        return await AddRecord(zoneId, record, "TXT", name, cancellationToken).NoSync();
     }
 
     public async ValueTask<DnsRecordsDnsResponseSingle> AddMxRecord(string zoneId, string name, string content, int priority, int ttl = 1,
@@ -131,10 +129,10 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
             }
         };
 
-        return await AddRecord(zoneId, record, cancellationToken).NoSync();
+        return await AddRecord(zoneId, record, "MX", name, cancellationToken).NoSync();
     }
 
-    private async ValueTask<DnsRecordsDnsResponseSingle> AddRecord(string zoneId, DnsRecordsDnsRecordBatchPost record, CancellationToken cancellationToken)
+    private async ValueTask<DnsRecordsDnsResponseSingle> AddRecord(string zoneId, DnsRecordsDnsRecordBatchPost record, string type, string name, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(zoneId);
         ArgumentNullException.ThrowIfNull(record);
@@ -145,12 +143,12 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
         {
             Dns_recordsRequestBuilder? dnsRecords = client.Zones[zoneId].Dns_records;
             DnsRecordsDnsResponseSingle? result = await dnsRecords.PostAsync(record, null, cancellationToken).NoSync();
-            _logger.LogInformation("Successfully added {Type} record for zone {ZoneId}: {Name}", GetRecordString(record, "type"), zoneId, GetRecordString(record, "name"));
+            _logger.LogInformation("Successfully added {Type} record for zone {ZoneId}: {Name}", type, zoneId, name);
             return result ?? throw new InvalidOperationException("Cloudflare returned an empty response after creating the DNS record.");
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to add {Type} record for zone {ZoneId}: {Name}", GetRecordString(record, "type"), zoneId, GetRecordString(record, "name"));
+            _logger.LogError(ex, "Failed to add {Type} record for zone {ZoneId}: {Name}", type, zoneId, name);
             throw;
         }
     }
@@ -198,20 +196,20 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
                 return;
             }
 
-            DnsRecordsDnsRecordResponse? recordToDelete = records.Result.FirstOrDefault(r =>
-                string.Equals(GetRecordString(r, "name"), name, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(GetRecordString(r, "type"), type, StringComparison.OrdinalIgnoreCase));
+            string? recordId = null;
+            foreach (DnsRecordsDnsRecordResponse record in records.Result)
+            {
+                if (!string.Equals(record.Type, type, StringComparison.OrdinalIgnoreCase)) continue;
+                (string? recordName, string? id) = GetIdentity(record);
+                if (!string.Equals(recordName, name, StringComparison.OrdinalIgnoreCase)) continue;
+                recordId = id ?? throw new InvalidOperationException($"Record ID is null for {type} record {name} in zone {zoneId}");
+                break;
+            }
 
-            if (recordToDelete == null)
+            if (recordId == null)
             {
                 _logger.LogWarning("No {Type} record found with name {Name} in zone {ZoneId}", type, name, zoneId);
                 return;
-            }
-
-            string? recordId = GetRecordString(recordToDelete, "id");
-            if (recordId == null)
-            {
-                throw new InvalidOperationException($"Record ID is null for {type} record {name} in zone {zoneId}");
             }
 
             await DeleteRecordById(zoneId, recordId, cancellationToken).NoSync();
@@ -249,9 +247,9 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
                 if (records?.Result is not { } pageRecords || pageRecords.Count == 0)
                     break;
 
-                recordIds.AddRange(pageRecords.Where(record => string.Equals(GetRecordString(record, "type"), type, StringComparison.OrdinalIgnoreCase))
-                                              .Select(record => GetRecordString(record, "id"))
-                                              .OfType<string>());
+                foreach (DnsRecordsDnsRecordResponse record in pageRecords)
+                    if (string.Equals(record.Type, type, StringComparison.OrdinalIgnoreCase) && GetIdentity(record).Id is string id)
+                        recordIds.Add(id);
 
                 double? totalPages = records.ResultInfo?.TotalPages;
 
@@ -273,14 +271,43 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
         }
     }
 
-    private static string? GetRecordString(IParsable record, string name)
+    // The client exposes name and id on each concrete DNS variant. Keep a wire fallback for new types.
+    private static (string? Name, string? Id) GetIdentity(DnsRecordsDnsRecordResponse record) => record switch
+    {
+        DnsRecordsDnsRecordResponseAnyOf1OneOf1Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf1OneOf2Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf1OneOf3Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf1OneOf4Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf1OneOf5Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf1OneOf6Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf1OneOf7Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf1OneOf8Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf2OneOf1Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf2OneOf2Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf2OneOf3Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf2OneOf4Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf2OneOf5Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf2OneOf6Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf2OneOf7Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf2OneOf8Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf2OneOf9Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf2OneOf10Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf2OneOf11Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf2OneOf12Variant item => (item.Name, item.Id),
+        DnsRecordsDnsRecordResponseAnyOf2OneOf13Variant item => (item.Name, item.Id),
+        _ => ReadUnknownIdentity(record)
+    };
+
+    private static (string? Name, string? Id) ReadUnknownIdentity(DnsRecordsDnsRecordResponse record)
     {
         using var writer = new Microsoft.Kiota.Serialization.Json.JsonSerializationWriter();
         writer.WriteObjectValue(null, record);
-        using JsonDocument document = JsonDocument.Parse(writer.GetSerializedContent());
-        return document.RootElement.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String
-            ? value.GetString()
-            : null;
+        using var stream = writer.GetSerializedContent();
+        using JsonDocument document = JsonDocument.Parse(stream);
+        return (Field("name"), Field("id"));
+
+        string? Field(string key) => document.RootElement.TryGetProperty(key, out JsonElement value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString() : null;
     }
 
     public ValueTask RemoveARecord(string zoneId, string name, CancellationToken cancellationToken = default)
