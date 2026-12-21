@@ -1,23 +1,71 @@
+using System;
+using System.Collections.Generic;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Microsoft.Kiota.Abstractions;
 using Soenneker.Cloudflare.DnsRecords.Abstract;
-using Soenneker.Cloudflare.OpenApiClient;
 using Soenneker.Cloudflare.OpenApiClient.Models;
 using Soenneker.Cloudflare.OpenApiClient.Zones.Item.Dns_records;
 using Soenneker.Cloudflare.OpenApiClient.Zones.Item.Dns_records.Item;
 using Soenneker.Cloudflare.Utils.Client.Abstract;
 using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
-using System;
-using System.Collections.Generic;
-using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace Soenneker.Cloudflare.DnsRecords;
 
 /// <inheritdoc cref="ICloudflareDnsRecordsUtil" />
 public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
 {
+    private static readonly Action<ILogger, string?, string?, string?, Exception?> _logAddARecord =
+        LoggerMessage.Define<string?, string?, string?>(LogLevel.Information, default, "Adding A record for zone {ZoneId}: {Name} -> {Content}");
+
+    private static readonly Action<ILogger, string?, string?, string?, Exception?> _logAddCnameRecord =
+        LoggerMessage.Define<string?, string?, string?>(LogLevel.Information, default, "Adding CNAME record for zone {ZoneId}: {Name} -> {Content}");
+
+    private static readonly Action<ILogger, string?, string?, string?, Exception?> _logAddTxtRecord =
+        LoggerMessage.Define<string?, string?, string?>(LogLevel.Information, default, "Adding TXT record for zone {ZoneId}: {Name} -> {Content}");
+
+    private static readonly Action<ILogger, string?, string?, string?, int, Exception?> _logAddMxRecord =
+        LoggerMessage.Define<string?, string?, string?, int>(LogLevel.Information, default, "Adding MX record for zone {ZoneId}: {Name} -> {Content} (Priority: {Priority})");
+
+    private static readonly Action<ILogger, string?, string?, string?, Exception?> _logAddRecordSucceeded =
+        LoggerMessage.Define<string?, string?, string?>(LogLevel.Information, default, "Successfully added {Type} record for zone {ZoneId}: {Name}");
+
+    private static readonly Action<ILogger, string?, string?, string?, Exception?> _logAddRecordFailed =
+        LoggerMessage.Define<string?, string?, string?>(LogLevel.Error, default, "Failed to add {Type} record for zone {ZoneId}: {Name}");
+
+    private static readonly Action<ILogger, string?, string?, Exception?> _logDeleteRecordById =
+        LoggerMessage.Define<string?, string?>(LogLevel.Information, default, "Deleting DNS record {RecordId} from zone {ZoneId}");
+
+    private static readonly Action<ILogger, string?, string?, Exception?> _logDeleteRecordByIdSucceeded =
+        LoggerMessage.Define<string?, string?>(LogLevel.Information, default, "Successfully deleted DNS record {RecordId} from zone {ZoneId}");
+
+    private static readonly Action<ILogger, string?, string?, Exception?> _logDeleteRecordByIdFailed =
+        LoggerMessage.Define<string?, string?>(LogLevel.Error, default, "Failed to delete DNS record {RecordId} from zone {ZoneId}");
+
+    private static readonly Action<ILogger, string?, string?, string?, Exception?> _logDeleteRecordByNameAndType =
+        LoggerMessage.Define<string?, string?, string?>(LogLevel.Information, default, "Deleting {Type} record {Name} from zone {ZoneId}");
+
+    private static readonly Action<ILogger, string?, Exception?> _logDeleteRecordByNameAndTypeWarning =
+        LoggerMessage.Define<string?>(LogLevel.Warning, default, "No DNS records found in zone {ZoneId}");
+
+    private static readonly Action<ILogger, string?, string?, string?, Exception?> _logRecordNotFound =
+        LoggerMessage.Define<string?, string?, string?>(LogLevel.Warning, default, "No {Type} record found with name {Name} in zone {ZoneId}");
+
+    private static readonly Action<ILogger, string?, string?, string?, Exception?> _logDeleteRecordByNameAndTypeFailed =
+        LoggerMessage.Define<string?, string?, string?>(LogLevel.Error, default, "Failed to delete {Type} record {Name} from zone {ZoneId}");
+
+    private static readonly Action<ILogger, string?, string?, Exception?> _logDeleteRecordsByType =
+        LoggerMessage.Define<string?, string?>(LogLevel.Information, default, "Deleting all {Type} records from zone {ZoneId}");
+
+    private static readonly Action<ILogger, int, string?, string?, Exception?> _logDeletedRecords =
+        LoggerMessage.Define<int, string?, string?>(LogLevel.Information, default, "Deleted {Count} {Type} records from zone {ZoneId}");
+
+    private static readonly Action<ILogger, string?, string?, Exception?> _logDeleteRecordsByTypeFailed =
+        LoggerMessage.Define<string?, string?>(LogLevel.Error, default, "Failed to delete all {Type} records from zone {ZoneId}");
+
     private readonly ICloudflareClientUtil _clientUtil;
     private readonly ILogger<CloudflareDnsRecordsUtil> _logger;
 
@@ -34,7 +82,7 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
         ArgumentException.ThrowIfNullOrEmpty(name);
         ArgumentException.ThrowIfNullOrEmpty(content);
 
-        _logger.LogInformation("Adding A record for zone {ZoneId}: {Name} -> {Content}", zoneId, name, content);
+        _logAddARecord(_logger, zoneId, name, content, null);
 
         var record = new DnsRecordsDnsRecordBatchPost
         {
@@ -60,7 +108,7 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
         ArgumentException.ThrowIfNullOrEmpty(name);
         ArgumentException.ThrowIfNullOrEmpty(content);
 
-        _logger.LogInformation("Adding CNAME record for zone {ZoneId}: {Name} -> {Content}", zoneId, name, content);
+        _logAddCnameRecord(_logger, zoneId, name, content, null);
 
         var record = new DnsRecordsDnsRecordBatchPost
         {
@@ -86,7 +134,7 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
         ArgumentException.ThrowIfNullOrEmpty(name);
         ArgumentException.ThrowIfNullOrEmpty(content);
 
-        _logger.LogInformation("Adding TXT record for zone {ZoneId}: {Name} -> {Content}", zoneId, name, content);
+        _logAddTxtRecord(_logger, zoneId, name, content, null);
 
         var record = new DnsRecordsDnsRecordBatchPost
         {
@@ -112,7 +160,7 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
         ArgumentException.ThrowIfNullOrEmpty(name);
         ArgumentException.ThrowIfNullOrEmpty(content);
 
-        _logger.LogInformation("Adding MX record for zone {ZoneId}: {Name} -> {Content} (Priority: {Priority})", zoneId, name, content, priority);
+        _logAddMxRecord(_logger, zoneId, name, content, priority, null);
 
         var record = new DnsRecordsDnsRecordBatchPost
         {
@@ -137,18 +185,18 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
         ArgumentException.ThrowIfNullOrEmpty(zoneId);
         ArgumentNullException.ThrowIfNull(record);
 
-        CloudflareOpenApiClient client = await _clientUtil.Get(cancellationToken).NoSync();
+        IRequestAdapter adapter = await _clientUtil.GetRequestAdapter(cancellationToken).NoSync();
 
         try
         {
-            Dns_recordsRequestBuilder? dnsRecords = client.Zones[zoneId].Dns_records;
+            Dns_recordsRequestBuilder dnsRecords = BuildDnsRecords(adapter, zoneId);
             DnsRecordsDnsResponseSingle? result = await dnsRecords.PostAsync(record, null, cancellationToken).NoSync();
-            _logger.LogInformation("Successfully added {Type} record for zone {ZoneId}: {Name}", type, zoneId, name);
+            _logAddRecordSucceeded(_logger, type, zoneId, name, null);
             return result ?? throw new InvalidOperationException("Cloudflare returned an empty response after creating the DNS record.");
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to add {Type} record for zone {ZoneId}: {Name}", type, zoneId, name);
+            _logAddRecordFailed(_logger, type, zoneId, name, ex);
             throw;
         }
     }
@@ -158,19 +206,19 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
         ArgumentNullException.ThrowIfNull(zoneId);
         ArgumentNullException.ThrowIfNull(recordId);
 
-        _logger.LogInformation("Deleting DNS record {RecordId} from zone {ZoneId}", recordId, zoneId);
+        _logDeleteRecordById(_logger, recordId, zoneId, null);
 
-        CloudflareOpenApiClient client = await _clientUtil.Get(cancellationToken).NoSync();
+        IRequestAdapter adapter = await _clientUtil.GetRequestAdapter(cancellationToken).NoSync();
 
         try
         {
-            WithDnsRecordItemRequestBuilder dnsRecords = client.Zones[zoneId].Dns_records[recordId];
+            WithDnsRecordItemRequestBuilder dnsRecords = BuildDnsRecord(adapter, zoneId, recordId);
             await dnsRecords.DeleteAsync(cancellationToken: cancellationToken).NoSync();
-            _logger.LogInformation("Successfully deleted DNS record {RecordId} from zone {ZoneId}", recordId, zoneId);
+            _logDeleteRecordByIdSucceeded(_logger, recordId, zoneId, null);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to delete DNS record {RecordId} from zone {ZoneId}", recordId, zoneId);
+            _logDeleteRecordByIdFailed(_logger, recordId, zoneId, ex);
             throw;
         }
     }
@@ -181,18 +229,18 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(type);
 
-        _logger.LogInformation("Deleting {Type} record {Name} from zone {ZoneId}", type, name, zoneId);
+        _logDeleteRecordByNameAndType(_logger, type, name, zoneId, null);
 
-        CloudflareOpenApiClient client = await _clientUtil.Get(cancellationToken);
+        IRequestAdapter adapter = await _clientUtil.GetRequestAdapter(cancellationToken);
 
         try
         {
-            Dns_recordsRequestBuilder dnsRecords = client.Zones[zoneId].Dns_records;
+            Dns_recordsRequestBuilder dnsRecords = BuildDnsRecords(adapter, zoneId);
             DnsRecordsDnsResponseList? records = await dnsRecords.GetAsync(cancellationToken: cancellationToken).NoSync();
 
             if (records?.Result == null)
             {
-                _logger.LogWarning("No DNS records found in zone {ZoneId}", zoneId);
+                _logDeleteRecordByNameAndTypeWarning(_logger, zoneId, null);
                 return;
             }
 
@@ -208,7 +256,7 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
 
             if (recordId == null)
             {
-                _logger.LogWarning("No {Type} record found with name {Name} in zone {ZoneId}", type, name, zoneId);
+                _logRecordNotFound(_logger, type, name, zoneId, null);
                 return;
             }
 
@@ -216,7 +264,7 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to delete {Type} record {Name} from zone {ZoneId}", type, name, zoneId);
+            _logDeleteRecordByNameAndTypeFailed(_logger, type, name, zoneId, ex);
             throw;
         }
     }
@@ -226,30 +274,31 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
         ArgumentNullException.ThrowIfNull(zoneId);
         ArgumentNullException.ThrowIfNull(type);
 
-        _logger.LogInformation("Deleting all {Type} records from zone {ZoneId}", type, zoneId);
+        _logDeleteRecordsByType(_logger, type, zoneId, null);
 
-        CloudflareOpenApiClient client = await _clientUtil.Get(cancellationToken).NoSync();
+        IRequestAdapter adapter = await _clientUtil.GetRequestAdapter(cancellationToken).NoSync();
 
         try
         {
-            Dns_recordsRequestBuilder dnsRecords = client.Zones[zoneId].Dns_records;
-            var recordIds = new List<string>();
+            Dns_recordsRequestBuilder dnsRecords = BuildDnsRecords(adapter, zoneId);
+            List<string>? recordIds = null;
             var page = 1;
+            Action<RequestConfiguration<Dns_recordsRequestBuilder.Dns_recordsRequestBuilderGetQueryParameters>> configurePage = config =>
+            {
+                config.QueryParameters.Page = page;
+                config.QueryParameters.PerPage = 100;
+            };
 
             while (true)
             {
-                DnsRecordsDnsResponseList? records = await dnsRecords.GetAsync(config =>
-                {
-                    config.QueryParameters.Page = page;
-                    config.QueryParameters.PerPage = 100;
-                }, cancellationToken).NoSync();
+                DnsRecordsDnsResponseList? records = await dnsRecords.GetAsync(configurePage, cancellationToken).NoSync();
 
                 if (records?.Result is not { } pageRecords || pageRecords.Count == 0)
                     break;
 
                 foreach (DnsRecordsDnsRecordResponse record in pageRecords)
                     if (string.Equals(record.Type, type, StringComparison.OrdinalIgnoreCase) && GetIdentity(record).Id is string id)
-                        recordIds.Add(id);
+                        (recordIds ??= new List<string>()).Add(id);
 
                 double? totalPages = records.ResultInfo?.TotalPages;
 
@@ -259,14 +308,17 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
                 page++;
             }
 
-            foreach (string recordId in recordIds)
-                await DeleteRecordById(zoneId, recordId, cancellationToken).NoSync();
+            if (recordIds is not null)
+            {
+                foreach (string recordId in recordIds)
+                    await DeleteRecordById(zoneId, recordId, cancellationToken).NoSync();
+            }
 
-            _logger.LogInformation("Deleted {Count} {Type} records from zone {ZoneId}", recordIds.Count, type, zoneId);
+            _logDeletedRecords(_logger, recordIds?.Count ?? 0, type, zoneId, null);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to delete all {Type} records from zone {ZoneId}", type, zoneId);
+            _logDeleteRecordsByTypeFailed(_logger, type, zoneId, ex);
             throw;
         }
     }
@@ -328,5 +380,17 @@ public sealed class CloudflareDnsRecordsUtil : ICloudflareDnsRecordsUtil
     public ValueTask RemoveMxRecord(string zoneId, string name, CancellationToken cancellationToken = default)
     {
         return DeleteRecordByNameAndType(zoneId, name, "MX", cancellationToken);
+    }
+
+    internal static Dns_recordsRequestBuilder BuildDnsRecords(IRequestAdapter adapter, string zoneId)
+    {
+        string baseUrl = adapter.BaseUrl ?? throw new InvalidOperationException("The Cloudflare request adapter has no base URL.");
+        return new Dns_recordsRequestBuilder(new Dictionary<string, object> { ["baseurl"] = baseUrl, ["zoneId"] = zoneId }, adapter);
+    }
+
+    internal static WithDnsRecordItemRequestBuilder BuildDnsRecord(IRequestAdapter adapter, string zoneId, string dnsRecordId)
+    {
+        string baseUrl = adapter.BaseUrl ?? throw new InvalidOperationException("The Cloudflare request adapter has no base URL.");
+        return new WithDnsRecordItemRequestBuilder(new Dictionary<string, object> { ["baseurl"] = baseUrl, ["zoneId"] = zoneId, ["dnsRecordId"] = dnsRecordId }, adapter);
     }
 }
